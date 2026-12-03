@@ -12,6 +12,7 @@ from typing import Optional
 
 from config import ConfigManager, DATA_FILE
 from monitor import ProcessMonitor
+from ui_motion import Motion, MotionButton
 
 # ---- 常量 ----
 APP_TITLE = "AppCounter - 应用使用统计"
@@ -72,7 +73,8 @@ class DarkDialog(simpledialog.Dialog):
         self.configure(bg=COLOR_BG)
         master.configure(bg=COLOR_BG, padx=10, pady=6)
         self.resizable(False, False)
-        self.bind("<Map>", lambda event: _dark_titlebar(self) if event.widget == self else None)
+        self._root().motion.prepare_fade(self)
+        self.bind("<Map>", self._mapped)
         ttk.Label(master, text=self.message, wraplength=340, justify="left").pack(anchor="w")
         if self.initial is not None:
             self.entry = ttk.Entry(master, width=32)
@@ -81,15 +83,20 @@ class DarkDialog(simpledialog.Dialog):
             self.entry.pack(fill=tk.X, pady=(6, 0))
             return self.entry
 
+    def _mapped(self, event):
+        if event.widget == self:
+            _dark_titlebar(self)
+            self._root().motion.fade_in(self)
+
     def buttonbox(self):
         actions = ttk.Frame(self)
         actions.pack(fill=tk.X, padx=15, pady=(0, 12))
-        ok = ttk.Button(actions, text="确定", command=self.ok,
+        ok = MotionButton(actions, text="确定", command=self.ok,
                         style="Danger.TButton" if self.confirm else "Primary.TButton")
         ok.pack(side=tk.RIGHT)
         ok.bind("<Return>", self.ok)
         if self.confirm or self.initial is not None:
-            cancel = ttk.Button(actions, text="取消", command=self.cancel)
+            cancel = MotionButton(actions, text="取消", command=self.cancel)
             cancel.pack(side=tk.RIGHT, padx=(0, 5))
             cancel.bind("<Return>", self.cancel)
             if self.confirm:
@@ -111,6 +118,7 @@ class DatePicker:
         self.entry = entry
         self.top = tk.Toplevel(parent)
         self.top.title("选择日期")
+        self.top._root().motion.prepare_fade(self.top)
         self.top.resizable(False, False)
         self.top.configure(bg=COLOR_BG)
         self.top.transient(parent.winfo_toplevel())
@@ -127,6 +135,7 @@ class DatePicker:
         ey = entry.winfo_rooty() + entry.winfo_height() + 2
         self.top.geometry(f"+{ex}+{ey}")
         _dark_titlebar(self.top)
+        self.top._root().motion.fade_in(self.top)
         self.top.focus_set()
         self.top.bind("<Escape>", lambda event: self.top.destroy())
         self.top.bind("<FocusOut>", self._on_focus_out)
@@ -142,10 +151,10 @@ class DatePicker:
     def _build(self):
         nav = ttk.Frame(self.top, padding=(5, 5))
         nav.pack(fill=tk.X)
-        ttk.Button(nav, text="‹", width=3, command=self._prev_month).pack(side=tk.LEFT)
+        MotionButton(nav, text="‹", width=3, command=self._prev_month).pack(side=tk.LEFT)
         self.lbl_month = ttk.Label(nav, style="Summary.TLabel")
         self.lbl_month.pack(side=tk.LEFT, expand=True)
-        ttk.Button(nav, text="›", width=3, command=self._next_month).pack(side=tk.RIGHT)
+        MotionButton(nav, text="›", width=3, command=self._next_month).pack(side=tk.RIGHT)
 
         self._grid_frame = ttk.Frame(self.top, padding=(5, 0, 5, 5))
         self._grid_frame.pack()
@@ -165,7 +174,7 @@ class DatePicker:
             for column, day in enumerate(week):
                 if day:
                     is_today = (self._year, self._month, day) == (today.year, today.month, today.day)
-                    ttk.Button(self._grid_frame, text=str(day), width=3,
+                    MotionButton(self._grid_frame, text=str(day), width=3,
                                style="Primary.TButton" if is_today else "TButton",
                                command=lambda d=day: self._select(d)
                                ).grid(row=row, column=column, padx=1, pady=1)
@@ -200,6 +209,8 @@ class AppCounterGUI:
         self.monitor = monitor
 
         self.root = tk.Tk()
+        self.motion = Motion(self.root, lambda: self.config.get_setting("reduce_motion", False))
+        self.root.motion = self.motion
         self.root.title(APP_TITLE)
         scale = float(self.root.tk.call("tk", "scaling")) / (96 / 72)
         self.root.geometry(f"{round(640 * scale)}x{round(420 * scale)}")
@@ -331,6 +342,35 @@ class AppCounterGUI:
         self._build_history_tab()
         self._build_manage_tab()
         self._build_settings_tab()
+        self.tab_indicator = tk.Frame(self.notebook, bg=COLOR_PRIMARY, height=2)
+        self._indicator_bounds = None
+        self.notebook.bind("<<NotebookTabChanged>>", self._move_tab_indicator, add="+")
+        self.notebook.bind("<Configure>", self._move_tab_indicator, add="+")
+
+    def _move_tab_indicator(self, event=None):
+        selected = self.notebook.index("current")
+        page = self.root.nametowidget(self.notebook.select())
+        y = max(1, page.winfo_y() - 3)
+        # Read native tab hit regions; keep ttk's actual DPI/font-dependent geometry.
+        xs = [x for x in range(0, self.notebook.winfo_width(), 2)
+              if str(self.notebook.tk.call(str(self.notebook), "identify", "tab", x, y)) == str(selected)]
+        if not xs:
+            return
+        target = (xs[0] + 5, xs[-1] - xs[0] - 8)
+        start = self._indicator_bounds or target
+        self.tab_indicator.place(y=y, height=2)
+        self.tab_indicator.lift()
+
+        def place(t):
+            self._indicator_bounds = tuple(a + (b - a) * t for a, b in zip(start, target))
+            self.tab_indicator.place_configure(x=round(self._indicator_bounds[0]),
+                                               width=max(1, round(self._indicator_bounds[1])))
+
+        if start == target:
+            self.motion.cancel(self.notebook, "tab")
+            place(1)
+        else:
+            self.motion.animate(self.notebook, "tab", 200, place)
 
     def _build_status_bar(self):
         status_bar = ttk.Frame(self.root, padding=(9, 4))
@@ -355,7 +395,7 @@ class AppCounterGUI:
             ("重置今日", "Danger.TButton", self._reset_today),
             ("切换到选中应用", "Primary.TButton", self._launch_selected),
         ):
-            ttk.Button(ctrl, text=label, style=style, command=action).pack(
+            MotionButton(ctrl, text=label, style=style, command=action).pack(
                 side=tk.RIGHT, padx=(4, 0))
         self.lbl_total_today = ttk.Label(ctrl, style="Summary.TLabel")
         self.lbl_total_today.pack(side=tk.LEFT)
@@ -396,13 +436,29 @@ class AppCounterGUI:
         enabled = self.config.get_enabled_processes()
         total = sum(counts.get(p, 0) for p in enabled)
         active = sum(1 for p in enabled if counts.get(p, 0) > 0)
-        self.lbl_total_today.config(text=f"今日 {total} 次 · {active}/{len(enabled)} 款有使用")
+        self._summary_active = active
+        self._summary_enabled = len(enabled)
+        previous = getattr(self, "_shown_total", total)
+        if getattr(self, "_target_total", None) != total:
+            self._target_total = total
+
+            def show_total(t):
+                self._shown_total = round(previous + (total - previous) * t)
+                self.lbl_total_today.config(text=f"今日 {self._shown_total} 次 · {self._summary_active}/{self._summary_enabled} 款有使用")
+
+            self.motion.animate(self.lbl_total_today, "count", 220, show_total)
+        else:
+            self.lbl_total_today.config(text=f"今日 {previous} 次 · {active}/{len(enabled)} 款有使用")
 
         selection = self.today_tree.selection()
+        focused = self.today_tree.focus()
         position = self.today_tree.yview()[0]
 
         # 刷新 Treeview
-        self.today_tree.delete(*self.today_tree.get_children())
+        existing = set(self.today_tree.get_children())
+        import psutil
+        running_names = {(p.info["name"] or "").lower()
+                         for p in psutil.process_iter(["name"])}
 
         # 构建排序列表
         rows = []
@@ -410,11 +466,7 @@ class AppCounterGUI:
             cnt = counts.get(proc, 0)
             is_enabled = self.config.watchlist.get(proc, {}).get("enabled", True)
             # 检查是否在运行
-            try:
-                import psutil
-                running = any(p.name().lower() == proc.lower() for p in psutil.process_iter(["name"]))
-            except Exception:
-                running = False
+            running = proc.lower() in running_names
             rows.append((display_name, proc, cnt, running, is_enabled))
 
         rows.sort(key=lambda x: (-x[2], x[0]))
@@ -424,10 +476,19 @@ class AppCounterGUI:
             tag = "running" if running else ("disabled" if not is_enabled else "not_running")
             values = (i, dname, proc, cnt, status)
             tags = (tag, "alternate") if i % 2 == 0 else (tag,)
-            self.today_tree.insert("", tk.END, iid=proc, values=values, tags=tags)
+            if proc in existing:
+                if tuple(map(str, self.today_tree.item(proc, "values"))) != tuple(map(str, values)) or self.today_tree.item(proc, "tags") != tags:
+                    self.today_tree.item(proc, values=values, tags=tags)
+                self.today_tree.move(proc, "", i - 1)
+            else:
+                self.today_tree.insert("", tk.END, iid=proc, values=values, tags=tags)
+        removed = existing - set(enabled)
+        if removed:
+            self.today_tree.delete(*removed)
         if selection and self.today_tree.exists(selection[0]):
             self.today_tree.selection_set(selection[0])
-            self.today_tree.focus(selection[0])
+        if focused and self.today_tree.exists(focused):
+            self.today_tree.focus(focused)
         self.today_tree.yview_moveto(position)
 
     def _launch_selected(self):
@@ -464,11 +525,11 @@ class AppCounterGUI:
             entry = ttk.Entry(dates, width=11)
             entry.pack(side=tk.LEFT)
             entry.bind("<Return>", lambda event: self._query_history())
-            ttk.Button(dates, text="日历", command=lambda e=entry: DatePicker(dates, e)).pack(
+            MotionButton(dates, text="日历", command=lambda e=entry: DatePicker(dates, e)).pack(
                 side=tk.LEFT, padx=(3, 8))
             entries.append(entry)
         self.entry_start, self.entry_end = entries
-        ttk.Button(dates, text="查询", style="Primary.TButton", command=self._query_history).pack(
+        MotionButton(dates, text="查询", style="Primary.TButton", command=self._query_history).pack(
             side=tk.LEFT)
 
         presets = ttk.Frame(frame, padding=(0, 0, 0, 6))
@@ -477,7 +538,7 @@ class AppCounterGUI:
         self.history_summary.pack(side=tk.RIGHT)
         for label, days in [("今天", 0), ("近3天", 3), ("近7天", 7),
                             ("近30天", 30), ("全部", -1)]:
-            ttk.Button(presets, text=label, command=lambda d=days: self._quick_query(d)).pack(
+            MotionButton(presets, text=label, command=lambda d=days: self._quick_query(d)).pack(
                 side=tk.LEFT, padx=(0, 4))
 
         tree_frame = ttk.Frame(frame)
@@ -552,7 +613,7 @@ class AppCounterGUI:
             ("手动添加", "TButton", self._add_custom_app),
             ("刷新", "TButton", self._refresh_manage),
         ):
-            ttk.Button(ctrl, text=label, style=style, command=action).pack(
+            MotionButton(ctrl, text=label, style=style, command=action).pack(
                 side=tk.RIGHT, padx=(4, 0))
         ttk.Label(ctrl, text="搜索", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
         self.search_var = tk.StringVar()
@@ -561,17 +622,21 @@ class AppCounterGUI:
             side=tk.LEFT, fill=tk.X, expand=True)
 
         self.manage_canvas, self.manage_list_frame = self._scrolling_list(frame)
-        self.root.bind("<MouseWheel>", lambda event: self.manage_canvas.yview_scroll(
-            -int(event.delta / 120), "units") if self.notebook.select() == str(frame) else None)
+        self.root.bind("<MouseWheel>", lambda event: self.motion.scroll(self.manage_canvas, event.delta)
+                       if event.widget.winfo_toplevel() == self.root and
+                       self.notebook.select() == str(frame) else None, add="+")
         self._all_manage_rows = []
 
-    @staticmethod
-    def _scrolling_list(parent):
+    def _scrolling_list(self, parent):
         area = ttk.Frame(parent)
         area.pack(fill=tk.BOTH, expand=True)
         canvas = tk.Canvas(area, bg=COLOR_BG, highlightthickness=0, width=0, height=0,
-                           yscrollincrement=16)
-        scrollbar = ttk.Scrollbar(area, orient=tk.VERTICAL, command=canvas.yview)
+                           yscrollincrement=1)
+        def scroll_direct(*args):
+            self.motion.cancel(canvas, "scroll")
+            canvas.yview(*args)
+
+        scrollbar = ttk.Scrollbar(area, orient=tk.VERTICAL, command=scroll_direct)
         list_frame = ttk.Frame(canvas)
         content = canvas.create_window((0, 0), window=list_frame, anchor="nw")
         list_frame.bind("<Configure>", lambda event: canvas.configure(
@@ -596,6 +661,7 @@ class AppCounterGUI:
         self._render_manage_rows(items)
 
     def _render_manage_rows(self, items):
+        self.motion.cancel(self.manage_canvas, "scroll")
         for widget in self.manage_list_frame.winfo_children():
             widget.destroy()
         for item in items:
@@ -615,13 +681,13 @@ class AppCounterGUI:
         row.pack(fill=tk.X, pady=(0, 2))
         buttons = ttk.Frame(row, style="Card.TFrame")
         buttons.pack(side=tk.RIGHT, padx=6, pady=4)
-        ttk.Button(buttons, text="禁用" if enabled else "启用",
+        MotionButton(buttons, text="禁用" if enabled else "启用",
                    style="TButton" if enabled else "Primary.TButton",
                    command=lambda: self._toggle_app(proc)).pack(side=tk.LEFT)
-        ttk.Button(buttons, text="重命名", command=lambda: self._rename_app(proc, dname)).pack(
+        MotionButton(buttons, text="重命名", command=lambda: self._rename_app(proc, dname)).pack(
             side=tk.LEFT, padx=(4, 0))
         if not is_default:
-            ttk.Button(buttons, text="删除", style="Danger.TButton",
+            MotionButton(buttons, text="删除", style="Danger.TButton",
                        command=lambda: self._delete_app(proc)).pack(side=tk.LEFT, padx=(4, 0))
 
         info = ttk.Frame(row, style="Card.TFrame")
@@ -727,6 +793,7 @@ class AppCounterGUI:
     def _new_dialog(self, title):
         dialog = tk.Toplevel(self.root, bg=COLOR_BG)
         dialog.withdraw()
+        self.motion.prepare_fade(dialog)
         dialog.title(title)
         dialog.transient(self.root)
         dialog.resizable(False, False)
@@ -742,6 +809,7 @@ class AppCounterGUI:
         _dark_titlebar(dialog)
         dialog.grab_set()
         dialog.focus_set()
+        self.motion.fade_in(dialog)
 
     def _show_scan_dialog(self, apps: dict):
         """勾选要添加的应用"""
@@ -759,13 +827,12 @@ class AppCounterGUI:
             for var in check_vars.values():
                 var.set(value)
 
-        ttk.Button(controls, text="取消全选", command=lambda: select_all(False)).pack(side=tk.RIGHT)
-        ttk.Button(controls, text="全选", command=lambda: select_all(True)).pack(
+        MotionButton(controls, text="取消全选", command=lambda: select_all(False)).pack(side=tk.RIGHT)
+        MotionButton(controls, text="全选", command=lambda: select_all(True)).pack(
             side=tk.RIGHT, padx=(0, 4))
 
         canvas, list_frame = self._scrolling_list(body)
-        dialog.bind("<MouseWheel>", lambda event: canvas.yview_scroll(
-            -int(event.delta / 120), "units"))
+        dialog.bind("<MouseWheel>", lambda event: self.motion.scroll(canvas, event.delta))
         for proc_name in sorted(apps, key=lambda key: apps[key]["display"]):
             var = tk.BooleanVar(value=True)
             check_vars[proc_name] = var
@@ -796,16 +863,16 @@ class AppCounterGUI:
 
         actions = ttk.Frame(body)
         actions.pack(fill=tk.X, pady=(6, 0))
-        ttk.Button(actions, text="添加选中", style="Primary.TButton",
+        MotionButton(actions, text="添加选中", style="Primary.TButton",
                    command=do_import).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        MotionButton(actions, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 4))
         self._show_dialog(dialog)
 
     def _add_custom_app(self):
         dialog = self._new_dialog("添加自定义软件")
         body = ttk.Frame(dialog, padding=12)
         body.pack(fill=tk.BOTH, expand=True)
-        ttk.Button(body, text="选择程序文件 (.exe)",
+        MotionButton(body, text="选择程序文件 (.exe)",
                    command=lambda: self._browse_exe(dialog, entry_proc, entry_name)
                    ).pack(anchor="w", pady=(0, 8))
 
@@ -830,8 +897,8 @@ class AppCounterGUI:
 
         actions = ttk.Frame(body)
         actions.pack(fill=tk.X)
-        ttk.Button(actions, text="添加", style="Primary.TButton", command=do_add).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 4))
+        MotionButton(actions, text="添加", style="Primary.TButton", command=do_add).pack(side=tk.RIGHT)
+        MotionButton(actions, text="取消", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 4))
         entry_proc.bind("<Return>", lambda event: do_add())
         entry_name.bind("<Return>", lambda event: do_add())
         self._show_dialog(dialog)
@@ -871,9 +938,13 @@ class AppCounterGUI:
         self._setting_row(card, "切换到应用时显示通知",
                           self.notify_var, self._on_notify_setting_change)
 
+        self.reduce_motion_var = tk.BooleanVar(value=self.config.get_setting("reduce_motion", False))
+        self._setting_row(card, "减少动态效果（同时遵循系统动画设置）",
+                          self.reduce_motion_var, self._on_motion_setting_change)
+
         interval_card = ttk.Frame(frame, style="Card.TFrame", padding=(9, 5))
         interval_card.pack(fill=tk.X, pady=(0, 4))
-        current_interval = self.config.get_setting("poll_interval_ms", 500)
+        current_interval = self.config.get_setting("poll_interval_ms", 1000)
         ttk.Label(interval_card, text="检测间隔", style="Card.TLabel").pack(side=tk.LEFT)
         self.interval_label = ttk.Label(interval_card, text=f"{current_interval} ms",
                                         style="Summary.Card.TLabel", width=9, anchor="e")
@@ -900,14 +971,18 @@ class AppCounterGUI:
 
         buttons = ttk.Frame(data_card, style="Card.TFrame")
         buttons.pack(fill=tk.X)
-        ttk.Button(buttons, text="清除今日数据", command=self._reset_today).pack(side=tk.LEFT)
-        ttk.Button(buttons, text="清除全部历史数据", style="Danger.TButton",
+        MotionButton(buttons, text="清除今日数据", command=self._reset_today).pack(side=tk.LEFT)
+        MotionButton(buttons, text="清除全部历史数据", style="Danger.TButton",
                    command=self._reset_all_data).pack(side=tk.LEFT, padx=(4, 0))
         ttk.Label(buttons, text="AppCounter 1.0.0", style="Detail.Card.TLabel").pack(side=tk.RIGHT)
 
     def _setting_row(self, parent, title: str, var: tk.BooleanVar, command):
         ttk.Checkbutton(parent, text=title, variable=var, command=command,
                         style="Card.TCheckbutton").pack(fill=tk.X, pady=2)
+
+    def _on_motion_setting_change(self):
+        self.config.set_setting("reduce_motion", self.reduce_motion_var.get())
+        self.motion.finish_all()
 
     def _on_tray_setting_change(self):
         self.config.set_setting("minimize_to_tray", self.tray_var.get())
@@ -989,6 +1064,8 @@ class AppCounterGUI:
         self.root.focus_force()
 
     def _quit_app(self):
+        self.root.after_cancel(self._refresh_job)
+        self.motion.finish_all()
         self.monitor.stop()
         # 确保退出前保存数据
         self.config.save()
@@ -1005,7 +1082,7 @@ class AppCounterGUI:
         self._refresh_today()
         self._refresh_manage()
         # 每 5 秒刷新 UI（不会触发重新扫描，只是刷新显示）
-        self.root.after(5000, self._schedule_refresh)
+        self._refresh_job = self.root.after(5000, self._schedule_refresh)
 
     # ==================== 运行入口 ====================
 

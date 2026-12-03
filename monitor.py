@@ -21,7 +21,7 @@ from config import ConfigManager
 DEBOUNCE_SECONDS = 0.0
 
 # 默认轮询间隔（秒），运行时可通过 config.settings["poll_interval_ms"] 调整
-DEFAULT_POLL_INTERVAL = 0.5
+DEFAULT_POLL_INTERVAL = 1.0
 
 # ---- Win32 API ----
 
@@ -145,7 +145,7 @@ class ProcessMonitor:
             except Exception as e:
                 print(f"[ProcessMonitor] 扫描异常: {e}")
             # 动态读取轮询间隔（毫秒），最小 100ms
-            interval_ms = max(100, self._config.get_setting("poll_interval_ms", 500))
+            interval_ms = max(100, self._config.get_setting("poll_interval_ms", 1000))
             time.sleep(interval_ms / 1000.0)
 
     # ---- 公开接口 ----

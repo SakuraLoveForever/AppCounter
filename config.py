@@ -48,7 +48,7 @@ DEFAULT_WATCHLIST: Dict[str, dict] = {
 DEFAULT_SETTINGS = {
     "start_with_windows": False,
     "minimize_to_tray": True,
-    "poll_interval_ms": 100,
+    "poll_interval_ms": 1000,
     "show_notifications": True,
 }
 
