@@ -60,7 +60,11 @@ class Motion:
         if not getattr(owner, '_motion_destroy_bound', False):
             owner.bind('<Destroy>', self._destroyed, add='+')
             owner._motion_destroy_bound = True
-        if not self.enabled or not owner.winfo_ismapped():
+        if not self.enabled:
+            self.finish_all()
+            update(1.0)
+            return
+        if not owner.winfo_ismapped():
             update(1.0)
             return
         started = time.perf_counter()
@@ -71,7 +75,7 @@ class Motion:
             if not owner.winfo_exists():
                 return
             progress = min(1.0, (time.perf_counter() - started) * 1000 / duration)
-            if not owner.winfo_ismapped():
+            if not self.enabled or not owner.winfo_ismapped():
                 progress = 1.0
             update(1 - (1 - progress) ** 3)
             if progress < 1:

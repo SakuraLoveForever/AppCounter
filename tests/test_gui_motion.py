@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import config
-from gui import AppCounterGUI, DarkDialog
+from gui import AppCounterGUI
+from ui.dialogs import DarkDialog
 from ui_motion import Motion, MotionButton
 
 
@@ -18,6 +19,9 @@ class FakeMonitor:
     is_running = False
 
     def add_callback(self, callback):
+        pass
+
+    def remove_callback(self, callback):
         pass
 
     def start(self):
@@ -88,8 +92,8 @@ class MotionTests(unittest.TestCase):
         owner.destroy()
         self.wait(130)
         self.assertFalse(self.app.motion.jobs)
-        self.app.reduce_motion_var.set(True)
-        self.app._on_motion_setting_change()
+        self.app.settings.variables["reduce_motion"].set(True)
+        self.app.settings._save_option("reduce_motion")
         self.app.motion.animate(self.root, 'instant', 100, values.append)
         self.assertEqual(values[-1], 1)
         self.assertFalse(self.app.motion.jobs)
@@ -103,15 +107,15 @@ class MotionTests(unittest.TestCase):
             self.assertFalse(self.app.motion.jobs)
         for proc in list(self.config.get_enabled_processes()):
             self.config.toggle_enabled(proc)
-        self.app._refresh_today()
+        self.app.today.refresh()
         self.wait()
-        self.assertEqual(self.app.today_tree.get_children(), ())
-        self.assertIn('0/0', self.app.lbl_total_today.cget('text'))
+        self.assertEqual(self.app.today.tree.get_children(), ())
+        self.assertIn('0/0', self.app.today.summary_label.cget('text'))
 
     def test_incremental_refresh_snapshot_and_row_retention(self):
-        self.app.reduce_motion_var.set(True)
-        self.app._on_motion_setting_change()
-        tree = self.app.today_tree
+        self.app.settings.variables["reduce_motion"].set(True)
+        self.app.settings._save_option("reduce_motion")
+        tree = self.app.today.tree
         selected = tree.get_children()[2]
         focused = tree.get_children()[1]
         tree.selection_set(selected)
@@ -119,7 +123,7 @@ class MotionTests(unittest.TestCase):
         tree.yview_moveto(.4)
         position = tree.yview()[0]
         with patch('psutil.process_iter', return_value=[SimpleNamespace(info={'name': 'QQ.EXE'}), SimpleNamespace(info={'name': None})]) as iterator, patch.object(tree, 'delete', wraps=tree.delete) as delete, patch.object(tree, 'insert', wraps=tree.insert) as insert:
-            self.app._refresh_today()
+            self.app.today.refresh()
             iterator.assert_called_once_with(['name'])
             delete.assert_not_called()
             insert.assert_not_called()
@@ -128,21 +132,21 @@ class MotionTests(unittest.TestCase):
         self.assertAlmostEqual(tree.yview()[0], position)
         self.assertIn('运行中', tree.item('qq.exe', 'values')[-1])
         self.config.toggle_enabled(selected)
-        self.app._refresh_today()
+        self.app.today.refresh()
         self.assertFalse(tree.exists(selected))
 
     def test_count_tween_latest_target_and_hidden(self):
         self.config.record_launch('qq.exe')
-        self.app._refresh_today()
+        self.app.today.refresh()
         self.wait(40)
         self.config.record_launch('qq.exe')
-        self.app._refresh_today()
+        self.app.today.refresh()
         self.wait()
-        self.assertIn('今日 2 次', self.app.lbl_total_today.cget('text'))
+        self.assertEqual('2', self.app.today.total_label.cget('text'))
         self.root.withdraw()
         self.config.record_launch('qq.exe')
-        self.app._refresh_today()
-        self.assertIn('今日 3 次', self.app.lbl_total_today.cget('text'))
+        self.app.today.refresh()
+        self.assertEqual('3', self.app.today.total_label.cget('text'))
         self.assertFalse(self.app.motion.jobs)
 
     def test_notebook_keyboard_indicator_and_minimum_layout(self):
@@ -159,9 +163,12 @@ class MotionTests(unittest.TestCase):
         self.assertFalse(self.app.motion.jobs)
         width, height = self.root.minsize()
         self.root.geometry(f'{width}x{height}')
-        self.wait(60)
-        for child in self.app.tab_settings.winfo_children():
-            self.assertLessEqual(child.winfo_y() + child.winfo_height(), self.app.tab_settings.winfo_height() + 1)
+        self.wait_until(lambda: self.root.winfo_width() == width and self.root.winfo_height() == height
+                        and self.app.notebook.winfo_width() == self.root.winfo_width() - 20
+                        and all(child.winfo_y() + child.winfo_height() <= self.app.settings.winfo_height() + 1
+                                for child in self.app.settings.winfo_children()))
+        for child in self.app.settings.winfo_children():
+            self.assertLessEqual(child.winfo_y() + child.winfo_height(), self.app.settings.winfo_height() + 1)
 
     def test_rapid_tab_return_before_first_frame_cancels_previous_target(self):
         self.app.notebook.select(0)
@@ -184,7 +191,7 @@ class MotionTests(unittest.TestCase):
 
     def test_buttons_native_command_focus_and_disabled(self):
         calls = []
-        button = MotionButton(self.app.tab_today, text='probe', command=lambda: calls.append(1))
+        button = MotionButton(self.app.today, text='probe', command=lambda: calls.append(1))
         button.pack()
         self.wait_until(button.winfo_ismapped)
         base = button._style.lookup(button._base_style, 'background')
@@ -218,7 +225,7 @@ class MotionTests(unittest.TestCase):
         button.destroy()
 
     def test_nested_error_dialog_grab_and_early_close(self):
-        self.app._add_custom_app()
+        self.app.manage.add_custom()
         self.wait(30)
         parent = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
 
@@ -235,19 +242,19 @@ class MotionTests(unittest.TestCase):
         self.assertFalse(self.app.motion.jobs)
 
     def test_scroll_reversal_empty_and_modal_close(self):
-        self.app.notebook.select(self.app.tab_manage)
+        self.app.notebook.select(self.app.manage)
         self.wait(30)
-        canvas = self.app.manage_canvas
+        canvas = self.app.manage.list.canvas
         self.app.motion.scroll(canvas, -120)
         self.wait(30)
         self.assertGreater(canvas.yview()[0], 0)
         self.app.motion.scroll(canvas, 120)
         self.wait()
         self.assertLessEqual(canvas.yview()[0], .02)
-        self.app.search_var.set('no-match-fixture')
+        self.app.manage.search_var.set('no-match-fixture')
         self.wait(30)
-        self.assertEqual(len(self.app.manage_list_frame.winfo_children()), 1)
-        self.app._add_custom_app()
+        self.assertEqual(len(self.app.manage.list.content.winfo_children()), 1)
+        self.app.manage.add_custom()
         self.wait(30)
         dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
         self.assertEqual(dialog.grab_current(), dialog)

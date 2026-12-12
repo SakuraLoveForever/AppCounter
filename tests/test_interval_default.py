@@ -21,19 +21,20 @@ class IntervalDefaultTests(unittest.TestCase):
                 self.assertEqual(config.ConfigManager().get_setting('poll_interval_ms'), 300)
         self.assertEqual(monitor.DEFAULT_POLL_INTERVAL, 1.0)
 
-    def test_missing_runtime_setting_sleeps_one_second(self):
+    def test_missing_runtime_setting_waits_one_second(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(config, 'DATA_FILE', str(Path(directory) / 'data.json')):
             manager = config.ConfigManager()
-            manager.settings.pop('poll_interval_ms')
+            manager._data['settings'].pop('poll_interval_ms')
             engine = monitor.ProcessMonitor(manager)
             engine._running = True
 
             def finish(seconds):
                 engine._running = False
+                return True
 
-            with patch.object(engine, '_scan'), patch('monitor.get_foreground_process_name', return_value=None), patch('monitor.time.sleep', side_effect=finish) as sleep:
+            with patch.object(engine, '_scan'), patch('monitor.get_foreground_process_name', return_value=None), patch.object(engine._stop_event, 'wait', side_effect=finish) as wait:
                 engine._run_loop()
-            sleep.assert_called_once_with(1.0)
+            wait.assert_called_once_with(1.0)
 
 
 if __name__ == '__main__':

@@ -6,8 +6,12 @@
 import json
 import os
 import sys
-from datetime import date, datetime
-from typing import Dict, Optional
+import copy
+import tempfile
+import threading
+import time
+from datetime import date
+from typing import Dict
 
 # 数据文件路径（与 exe/脚本 同目录，方便管理）
 if getattr(sys, "frozen", False):
@@ -53,29 +57,58 @@ DEFAULT_SETTINGS = {
 }
 
 
-class ConfigManager:
-    """管理所有配置和计数的单例"""
+class ConfigError(OSError):
+    """配置无法读取或安全保存；原文件不会被默认数据覆盖。"""
 
-    def __init__(self):
+
+class ConfigManager:
+    """线程安全的配置与计数存储，公开读取接口返回独立快照。"""
+
+    def __init__(self, path=None):
+        self.path = os.path.abspath(os.fspath(path if path is not None else DATA_FILE))
+        self._lock = threading.RLock()
+        self._last_error = ""
         self._data = self._load()
 
     # ---- 内部加载/保存 ----
 
     def _load(self) -> dict:
-        if os.path.exists(DATA_FILE):
-            try:
-                with open(DATA_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                # 合并新增的默认软件
-                merged = self._merge_defaults(data)
-                return merged
-            except (json.JSONDecodeError, OSError):
-                pass
-        return self._default_data()
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return self._default_data()
+        except (json.JSONDecodeError, UnicodeError, OSError) as error:
+            raise ConfigError(f"无法读取数据文件 {self.path}：{error}。原文件已保留。") from error
+        try:
+            self._validate(data)
+        except (TypeError, ValueError) as error:
+            raise ConfigError(f"数据文件格式错误 {self.path}：{error}。原文件已保留。") from error
+        # 合并新增的默认软件
+        return self._merge_defaults(data)
+
+    @staticmethod
+    def _validate(data):
+        if not isinstance(data, dict):
+            raise ValueError("根节点必须是对象")
+        for key in ("watchlist", "counts", "settings"):
+            if not isinstance(data.get(key, {}), dict):
+                raise ValueError(f"{key} 必须是对象")
+        for proc, info in data.get("watchlist", {}).items():
+            if not isinstance(info, dict) or not isinstance(info.get("display_name", proc), str):
+                raise ValueError(f"{proc} 的软件信息无效")
+            if not isinstance(info.get("exe_path", ""), str):
+                raise ValueError(f"{proc} 的程序路径无效")
+        for day, daily in data.get("counts", {}).items():
+            if not isinstance(daily, dict) or any(type(count) is not int or count < 0 for count in daily.values()):
+                raise ValueError(f"{day} 的计数无效")
+        interval = data.get("settings", {}).get("poll_interval_ms", 1000)
+        if type(interval) is not int or interval < 100:
+            raise ValueError("检测间隔必须是至少 100 ms 的整数")
 
     def _default_data(self) -> dict:
         return {
-            "watchlist": dict(DEFAULT_WATCHLIST),
+            "watchlist": copy.deepcopy(DEFAULT_WATCHLIST),
             "counts": {},
             "settings": dict(DEFAULT_SETTINGS),
         }
@@ -93,27 +126,69 @@ class ConfigManager:
             if key not in saved_settings:
                 saved_settings[key] = val
         data["settings"] = saved_settings
+        data.setdefault("counts", {})
         return data
 
     def save(self):
-        """保存数据到磁盘"""
-        try:
-            with open(DATA_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-        except OSError as e:
-            print(f"[ConfigManager] 保存失败: {e}")
+        """保存数据到磁盘；先关闭同目录临时文件，再原子替换旧文件。"""
+        with self._lock:
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(self.path),
+                                                 prefix=".appcounter-", suffix=".tmp", delete=False) as f:
+                    temporary_path = f.name
+                    json.dump(self._data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                for attempt in range(4):
+                    try:
+                        os.replace(temporary_path, self.path)
+                        break
+                    except PermissionError as error:
+                        # 本机并发落盘测试复现 Windows 瞬时共享锁；只重试已知错误，不改用非原子覆盖。
+                        if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32) or attempt == 3:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+                self._last_error = ""
+            except (OSError, TypeError, ValueError) as error:
+                self._last_error = f"无法保存数据文件 {self.path}：{error}。原文件已保留。"
+                raise ConfigError(self._last_error) from error
+            finally:
+                if temporary_path is not None and os.path.exists(temporary_path):
+                    try:
+                        os.remove(temporary_path)
+                    except OSError:
+                        pass
+
+    @property
+    def last_error(self):
+        with self._lock:
+            return self._last_error
+
+    def _commit(self, change):
+        """一次写事务；保存失败时恢复内存，避免 UI 显示未持久化的成功状态。"""
+        with self._lock:
+            previous = copy.deepcopy(self._data)
+            try:
+                result = change(self._data)
+                self.save()
+                return result
+            except Exception:
+                self._data = previous
+                raise
 
     # ---- 监控列表 CRUD ----
 
     @property
     def watchlist(self) -> Dict[str, dict]:
         """返回 {proc_name: {display_name, enabled, is_default}}"""
-        return self._data.setdefault("watchlist", {})
+        with self._lock:
+            return copy.deepcopy(self._data["watchlist"])
 
     def get_enabled_processes(self) -> Dict[str, str]:
         """返回已启用的 {proc_name: display_name}"""
         return {
-            p: info["display_name"]
+            p: info.get("display_name", p)
             for p, info in self.watchlist.items()
             if info.get("enabled", True)
         }
@@ -135,71 +210,78 @@ class ConfigManager:
     def get_exe_path(self, process_name: str) -> str:
         """获取应用的 exe 路径（用于启动）"""
         proc = process_name.strip().lower()
-        return self.watchlist.get(proc, {}).get("exe_path", "")
+        with self._lock:
+            return self._data["watchlist"].get(proc, {}).get("exe_path", "")
 
     def set_exe_path(self, process_name: str, exe_path: str):
         """设置应用的 exe 路径"""
         proc = process_name.strip().lower()
-        if proc in self.watchlist:
-            self.watchlist[proc]["exe_path"] = exe_path
-            self.save()
+        with self._lock:
+            if proc in self._data["watchlist"]:
+                self._commit(lambda data: data["watchlist"][proc].update(exe_path=exe_path))
 
     def add_custom(self, process_name: str, display_name: str, exe_path: str = ""):
         """添加自定义软件"""
         proc = process_name.strip().lower()
         if not proc:
-            return
+            return False
         if not proc.endswith(".exe"):
             proc += ".exe"
-        self.watchlist[proc] = {
-            "display_name": display_name.strip() or process_name,
-            "enabled": True,
-            "is_default": False,
-            "exe_path": exe_path,
-        }
-        self.save()
+        with self._lock:
+            if proc in self._data["watchlist"]:
+                return False
+            self._commit(lambda data: data["watchlist"].update({proc: {
+                "display_name": display_name.strip() or proc,
+                "enabled": True,
+                "is_default": False,
+                "exe_path": exe_path,
+            }}))
+            return True
 
     def remove_custom(self, process_name: str):
         """删除自定义软件（只能删除非默认的）"""
         proc = process_name.strip().lower()
-        if proc in self.watchlist and not self.watchlist[proc].get("is_default", False):
-            del self.watchlist[proc]
-            self.save()
+        with self._lock:
+            if proc in self._data["watchlist"] and not self._data["watchlist"][proc].get("is_default", False):
+                self._commit(lambda data: data["watchlist"].pop(proc))
 
     def toggle_enabled(self, process_name: str) -> bool:
         """切换启用/禁用状态，返回新状态"""
         proc = process_name.strip().lower()
-        if proc in self.watchlist:
-            current = self.watchlist[proc].get("enabled", True)
-            self.watchlist[proc]["enabled"] = not current
-            self.save()
-            return not current
-        return True
+        with self._lock:
+            if proc in self._data["watchlist"]:
+                current = self._data["watchlist"][proc].get("enabled", True)
+                self._commit(lambda data: data["watchlist"][proc].update(enabled=not current))
+                return not current
+            return True
 
     def rename_display(self, process_name: str, new_name: str):
         """重命名显示名称"""
         proc = process_name.strip().lower()
-        if proc in self.watchlist and new_name.strip():
-            self.watchlist[proc]["display_name"] = new_name.strip()
-            self.save()
+        with self._lock:
+            if proc in self._data["watchlist"] and new_name.strip():
+                self._commit(lambda data: data["watchlist"][proc].update(display_name=new_name.strip()))
 
     # ---- 计数 ----
 
     @property
     def counts(self) -> dict:
-        return self._data.setdefault("counts", {})
+        with self._lock:
+            return copy.deepcopy(self._data["counts"])
 
     def record_launch(self, process_name: str):
         """记录一次使用（窗口被激活/切换到前台）"""
         today = date.today().isoformat()
-        daily = self.counts.setdefault(today, {})
-        daily[process_name] = daily.get(process_name, 0) + 1
-        self.save()
+        def increment(data):
+            daily = data["counts"].setdefault(today, {})
+            daily[process_name] = daily.get(process_name, 0) + 1
+        self._commit(increment)
 
     def get_today_counts(self) -> Dict[str, int]:
         """获取今日计数 {proc: count}"""
         today = date.today().isoformat()
-        return dict(self.counts.get(today, {}))
+        with self._lock:
+            return dict(self._data["counts"].get(today, {}))
 
     def get_history(self, days: int = 30) -> Dict[str, Dict[str, int]]:
         """获取最近 N 天的历史数据 {date_str: {proc: count}}"""
@@ -207,54 +289,57 @@ class ConfigManager:
 
         result = {}
         today = date.today()
-        for i in range(days):
-            d = (today - timedelta(days=i)).isoformat()
-            if d in self.counts:
-                result[d] = dict(self.counts[d])
+        with self._lock:
+            for i in range(days):
+                d = (today - timedelta(days=i)).isoformat()
+                if d in self._data["counts"]:
+                    result[d] = dict(self._data["counts"][d])
         return result
 
     def get_total_counts(self) -> Dict[str, int]:
         """获取总计 {proc: total_count}"""
         totals: Dict[str, int] = {}
-        for daily in self.counts.values():
-            for proc, cnt in daily.items():
-                totals[proc] = totals.get(proc, 0) + cnt
+        with self._lock:
+            for daily in self._data["counts"].values():
+                for proc, cnt in daily.items():
+                    totals[proc] = totals.get(proc, 0) + cnt
         # 按次数降序排列
         return dict(sorted(totals.items(), key=lambda x: x[1], reverse=True))
 
     def get_range_counts(self, start: str, end: str) -> Dict[str, int]:
         """获取日期范围内的总计 {proc: total}"""
         totals: Dict[str, int] = {}
-        for day_str, daily in self.counts.items():
-            if start <= day_str <= end:
-                for proc, cnt in daily.items():
-                    totals[proc] = totals.get(proc, 0) + cnt
+        with self._lock:
+            for day_str, daily in self._data["counts"].items():
+                if start <= day_str <= end:
+                    for proc, cnt in daily.items():
+                        totals[proc] = totals.get(proc, 0) + cnt
         return dict(sorted(totals.items(), key=lambda x: x[1], reverse=True))
 
     def reset_today(self):
         """重置今日计数"""
         today = date.today().isoformat()
-        if today in self.counts:
-            del self.counts[today]
-            self.save()
+        with self._lock:
+            if today in self._data["counts"]:
+                self._commit(lambda data: data["counts"].pop(today))
 
     def reset_all(self):
         """清除所有历史计数"""
-        self._data["counts"] = {}
-        self.save()
+        self._commit(lambda data: data.update(counts={}))
 
     # ---- 设置 ----
 
     @property
     def settings(self) -> dict:
-        return self._data.setdefault("settings", {})
+        with self._lock:
+            return copy.deepcopy(self._data["settings"])
 
     def get_setting(self, key: str, default=None):
-        return self.settings.get(key, default)
+        with self._lock:
+            return copy.deepcopy(self._data["settings"].get(key, default))
 
     def set_setting(self, key: str, value):
-        self.settings[key] = value
-        self.save()
+        self._commit(lambda data: data["settings"].update({key: value}))
 
     # ---- 开机自启 ----
 
@@ -265,18 +350,22 @@ class ConfigManager:
     def enable_startup(self, exe_path: str = ""):
         """启用开机自启：在启动文件夹创建批处理"""
         if not exe_path and getattr(sys, "frozen", False):
-            exe_path = sys.executable
+            command = f'"{sys.executable}"'
         elif not exe_path:
             # 源码运行时，指向 main.py
             script_dir = os.path.dirname(os.path.abspath(__file__))
-            exe_path = os.path.join(script_dir, "main.py")
+            script = os.path.join(script_dir, "main.py")
+            command = f'"{sys.executable}" "{script}"'
+        else:
+            command = f'"{exe_path}"'
         try:
             os.makedirs(STARTUP_DIR, exist_ok=True)
             bat_content = (
                 f'@echo off\r\n'
-                f'start "" "{exe_path}" --console\r\n'
+                f'chcp 65001 >nul\r\n'
+                f'start "" {command} --console\r\n'
             )
-            with open(STARTUP_BAT, "w", encoding="ascii") as f:
+            with open(STARTUP_BAT, "w", encoding="utf-8", newline="") as f:
                 f.write(bat_content)
             return True
         except OSError:
