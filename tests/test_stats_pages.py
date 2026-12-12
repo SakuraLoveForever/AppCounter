@@ -78,6 +78,20 @@ class StatsPageTests(unittest.TestCase):
         self.assertEqual(page.tree.get_children()[-1], "a.exe")
         self.assertIn("▲", page.tree.heading("count", "text"))
 
+    def test_explicit_sort_keeps_the_selected_app_visible(self):
+        table = self.mount(RankingTable(self.root, status=True))
+        table.update_rows([StatRow(f"app{i:02}.exe", f"App {i:02}", 45 - i)
+                           for i in range(45)])
+        self.root.update()
+        item = "app00.exe"
+        table.tree.selection_set(item)
+        table.tree.focus(item)
+        self.assertTrue(table.tree.bbox(item))
+        table.sort_by("count")
+        self.root.update()
+        self.assertEqual(table.tree.selection(), (item,))
+        self.assertTrue(table.tree.bbox(item), "sorting should not scroll the selected app out of view")
+
     def test_hidden_refresh_skips_process_scan_and_updates_number(self):
         page = self.mount(TodayPage(self.root, self.config, self.root.motion))
         page.refresh()

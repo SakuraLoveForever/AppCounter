@@ -136,6 +136,9 @@ class RankingTable(ttk.Frame):
             self.tree.heading(column, text=self._headings[column] + suffix)
 
     def sort_by(self, column):
+        # Keep the on-screen selection in view when explicitly reordering.
+        # Passive statistics refreshes still preserve the current scroll offset.
+        visible_selection = next((item for item in self.tree.selection() if self.tree.bbox(item)), None)
         if column == self.sort_column:
             self.sort_descending = not self.sort_descending
         else:
@@ -143,6 +146,8 @@ class RankingTable(ttk.Frame):
             self.sort_descending = column in ("count", "rank", "status")
         self._update_headings()
         self.update_rows(self._rows)
+        if visible_selection is not None:
+            self.tree.see(visible_selection)
 
     def _bar(self, count, maximum):
         key = (count, maximum)
